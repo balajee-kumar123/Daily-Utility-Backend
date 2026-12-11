@@ -1,9 +1,16 @@
 const express = require('express');
 const router = express.Router();
+const multer = require('multer');
 const QuizQuestion = require('../models/QuizQuestion');
 const QuizResult = require('../models/QuizResult');
 
-// Admin PIN check karne ka helper (Render Environment Variable se aayega)
+// Vercel serverless ke liye memoryStorage (Max 4MB)
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 4 * 1024 * 1024 },
+});
+
+// Admin PIN check karne ka helper (Environment Variable se aayega)
 const verifyAdmin = (req, res, next) => {
   const adminPin = process.env.QUIZ_ADMIN_PIN || '1234';
   const providedPin = req.headers['x-admin-pin'] || req.body.adminPin;
@@ -14,7 +21,7 @@ const verifyAdmin = (req, res, next) => {
   next();
 };
 
-// 1. BULK UPLOAD QUESTIONS (Admin Only — 25/50/100 questions ek sath upload karein)
+// 1. BULK UPLOAD QUESTIONS (Admin Only — JSON se)
 router.post('/bulk-upload', verifyAdmin, async (req, res) => {
   try {
     const { questions } = req.body;
@@ -30,6 +37,109 @@ router.post('/bulk-upload', verifyAdmin, async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Upload failed', error: err.message });
+  }
+});
+
+// 1B. DIRECT PDF UPLOAD (Admin Only — Gemini API se auto JSON + MongoDB save)
+router.post('/upload-pdf', upload.single('pdf'), verifyAdmin, async (req, res) => {
+  try {
+    const { subject, topic } = req.body;
+
+    if (!req.file || !subject || !topic) {
+      return res.status(400).json({
+        success: false,
+        message: 'PDF file, Subject, aur Topic sab zaroori hain.',
+      });
+    }
+
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(500).json({
+        success: false,
+        message: 'GEMINI_API_KEY environment variable set nahi hai.',
+      });
+    }
+
+    const base64Pdf = req.file.buffer.toString('base64');
+
+    const prompt = `
+Extract all MCQ questions from this PDF and return a JSON array.
+Every item MUST strictly follow this schema:
+[
+  {
+    "subject": "${subject}",
+    "topic": "${topic}",
+    "correctIndex": 0,
+    "en": {
+      "question": "Question in English",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "explanation": "Short clear explanation in English"
+    },
+    "hi": {
+      "question": "सवाल हिंदी में",
+      "options": ["विकल्प A", "विकल्प B", "विकल्प C", "विकल्प D"],
+      "explanation": "हिंदी में संक्षिप्त व्याख्या"
+    }
+  }
+]
+Rules:
+- If the PDF is only in Hindi or only in English, translate accurately so BOTH "en" and "hi" are filled.
+- "correctIndex" must be 0, 1, 2, or 3.
+- Always provide exactly 4 options.
+`;
+
+    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`;
+
+    const aiRes = await fetch(geminiUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { text: prompt },
+              {
+                inlineData: {
+                  mimeType: 'application/pdf',
+                  data: base64Pdf,
+                },
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          responseMimeType: 'application/json',
+        },
+      }),
+    });
+
+    const aiData = await aiRes.json();
+    if (!aiRes.ok) {
+      return res.status(500).json({
+        success: false,
+        message: aiData.error?.message || 'Gemini API error',
+      });
+    }
+
+    const rawText = aiData.candidates?.[0]?.content?.parts?.[0]?.text;
+    const questions = JSON.parse(rawText);
+
+    if (!Array.isArray(questions) || questions.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'PDF mein koi valid MCQ nahi mila.',
+      });
+    }
+
+    const inserted = await QuizQuestion.insertMany(questions, { ordered: false });
+
+    res.status(201).json({
+      success: true,
+      message: `${inserted.length} questions PDF se successfully upload ho gaye!`,
+      count: inserted.length,
+    });
+  } catch (err) {
+    console.error('PDF Upload Error:', err);
+    res.status(500).json({ success: false, message: 'PDF upload failed', error: err.message });
   }
 });
 
